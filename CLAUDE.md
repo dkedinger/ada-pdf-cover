@@ -39,10 +39,11 @@ Everything lives in `add_accessibility_cover.py`, in ordered sections: dependenc
 
 **Cover generation:** `build_cover_page()` draws one letter-size page with reportlab and returns it as a `PdfReader`. The logo comes from `load_logo_bytes()`: it tries the configured URL first, then a local `logo.svg` (gitignored), and otherwise uses no logo. `svg_to_drawing()` optionally recolors every shape to `logo_color`. An empty `logo_color` means keep the SVG's own colors (the "full color" option).
 
-**Three processing modes, each a `*_one()` per-file function plus a `run_*_processing()` batch runner** (batches of `BATCH_SIZE`, with a rich progress bar):
+**Four processing modes, each a `*_one()` per-file function plus a `run_*_processing()` batch runner** (batches of `BATCH_SIZE`, with a rich progress bar):
 - **Dry/Full Run** (`process_one`, menu 1/2): archive the original to `_old_pdfs/`, then rewrite the file in place as cover + original pages.
 - **Replace Covers** (`replace_one`, menu 4): rebuild from the archived originals in `_old_pdfs/`, so covers never stack.
 - **Scan & Sync** (`sync_one`, menu 6): idempotent. Adds a cover when one is missing. When a cover exists, it rebuilds from the archive, or, when there's no archive, strips page 1 and archives the remainder first.
+- **Undo Covers** (`undo_one`, menu 7): if a file has a cover and an archived original, it moves the archive back with `os.replace`, which gives a byte-identical original and empties `_old_pdfs/`. With a cover but no archive, it strips page 1. With an archive but no cover, it skips the file as a conflict and never overwrites it. `find_ancestor_archive()` warns when the chosen folder is below the folder that holds `_old_pdfs/`.
 
 **Cover detection** (needed for idempotency): `pdf_has_cover()` checks the `COVER_MARKER_KEY` metadata key, then the invisible `COVER_MARKER_TEXT` on page 1. `pdf_has_legacy_cover()` recognizes covers made before markers existed by matching the fixed phrases in `COVER_FOOTER_SIGNATURE` / `COVER_TEXT_SIGNATURES`. If you change the wording that `build_cover_page()` writes, keep these constants in sync, or old covers will be stacked on.
 
@@ -51,6 +52,6 @@ Everything lives in `add_accessibility_cover.py`, in ordered sections: dependenc
 - `_encrypted_pdfs/`: only PDFs that truly need a password. `needs_password()` tries an empty password first, so owner-password-only PDFs get covered and are written out unencrypted.
 - `_failed_pdfs/`: unreadable files. This is usually corrupt source data, such as truncated downloads or non-PDF files named `.pdf`, not a script bug.
 
-Logs (`accessibility_log*.txt`, `replace_covers_log.txt`, `scan_sync_log.txt`) are also written into the target root.
+Logs (`accessibility_log*.txt`, `replace_covers_log.txt`, `scan_sync_log.txt`, `undo_covers_log.txt`) are also written into the target root.
 
 **Path input:** `normalize_path_input()` accepts plain paths with spaces, Finder-escaped (`\ `), quoted, `file://` and `%20` forms. It returns the first interpretation that exists on disk. Route any new path prompts through it.
