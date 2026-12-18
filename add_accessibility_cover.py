@@ -12,7 +12,8 @@ Adds a branded accessibility cover page to every PDF in a folder tree.
 • Embeds the logo (reads logo.svg alongside the script,
   falls back to downloading from url if provided, or continues without logo if neither is available)
 • Originals archived to  _old_pdfs/    (same subfolder structure)
-• Encrypted PDFs copied to  _encrypted_pdfs/
+• Password-protected PDFs copied to  _encrypted_pdfs/
+  (encrypted PDFs that open without a password are covered normally)
 • Unreadable / error PDFs copied to  _failed_pdfs/
 ──────────────────────────────────────────────────────────────────────────────
 
@@ -45,6 +46,9 @@ REQUIRED_PACKAGES = {
     "rich":      "rich",
     "requests":  "requests",
     "lxml":      "lxml",
+    # pypdf needs this to open AES-encrypted PDFs (otherwise it raises
+    # "cryptography>=3.1 is required for AES algorithm" on open).
+    "cryptography": "cryptography",
 }
 
 def _ensure_deps():
@@ -69,6 +73,7 @@ _ensure_deps()
 
 import io, re, shlex, shutil, time, textwrap
 from pathlib import Path
+from urllib.parse import unquote, urlparse
 
 import requests
 import lxml.etree as ET
@@ -77,7 +82,7 @@ from reportlab.graphics import renderPDF
 from reportlab.lib.pagesizes import letter
 from reportlab.lib.units import inch
 from reportlab.pdfgen import canvas as rl_canvas
-from pypdf import PdfReader, PdfWriter
+from pypdf import PdfReader, PdfWriter, PasswordType
 from pypdf.errors import PdfReadError
 
 from rich.console import Console
@@ -104,17 +109,46 @@ LIGHT_BG   = (0.95, 0.97, 0.99)
 
 
 def normalize_path_input(raw: str) -> str:
-    """Strip whitespace and unescape shell-style paths (\\ escapes, quotes)."""
+    """Turn whatever the user typed/pasted/dragged into a filesystem path.
+
+    Accepts, for example:
+      /Users/me/Local Sites/site            (plain, unescaped spaces)
+      /Users/me/Local\\ Sites/site           (Finder drag-and-drop / shell escaped)
+      "/Users/me/Local Sites/site"          (quoted)
+      file:///Users/me/Local%20Sites/site   (file URL, percent-encoded)
+      /Users/me/Local%20Sites/site          (percent-encoded path)
+
+    The first candidate that exists on disk wins; if none exist, the most
+    "cleaned" interpretation is returned so the error message is readable.
+    """
     raw = raw.strip()
     if not raw:
         return raw
+
+    if raw.lower().startswith("file://"):
+        return unquote(urlparse(raw).path)
+
+    candidates = []
+    # Literal text (minus one pair of wrapping quotes). Spaces kept as-is.
+    if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in "'\"":
+        candidates.append(raw[1:-1])
+    candidates.append(raw)
+
+    # Shell-unescaped form: handles "Local\\ Sites" and partial quoting.
     try:
         tokens = shlex.split(raw, posix=True)
         if tokens:
-            return tokens[0]
-    except ValueError:
+            candidates.append(" ".join(tokens))
+    except ValueError:  # e.g. an unmatched apostrophe in a folder name
         pass
-    return raw
+
+    # Percent-encoded spaces etc. (%20)
+    candidates += [unquote(c) for c in list(candidates) if "%" in c]
+
+    for c in candidates:
+        if Path(c).expanduser().exists():
+            return c
+    return candidates[-1]
 
 
 def hex_to_rgb(hex_str: str) -> tuple:
@@ -541,18 +575,34 @@ def _copy_to(pdf_path: Path, root: Path, dest_folder: str) -> Path:
     return dest
 
 
+def needs_password(reader: PdfReader) -> bool:
+    """True only if the PDF cannot be opened without a password.
+
+    Many "encrypted" PDFs have only an owner password (restrictions such as
+    no printing/copying) and open for anyone with an empty user password.
+    Those are decrypted here and processed like any other PDF; the rewritten
+    file is saved without the old encryption.
+    """
+    if not reader.is_encrypted:
+        return False
+    try:
+        return reader.decrypt("") == PasswordType.NOT_DECRYPTED
+    except Exception:
+        return True
+
+
 def process_one(pdf_path: Path, root: Path, cfg: dict, logo_bytes,
                 dry_run: bool) -> dict:
     r = {"path": pdf_path, "status": "ok", "pages": 0, "msg": ""}
     try:
         reader = PdfReader(str(pdf_path))
 
-        if reader.is_encrypted:
+        if needs_password(reader):
             if not dry_run:
                 _copy_to(pdf_path, root, ENCRYPTED_DIR)
             r["status"] = "encrypted"
-            r["msg"]    = (f"Encrypted — copied to {ENCRYPTED_DIR}/"
-                           if not dry_run else "Encrypted — would copy to encrypted_pdfs/")
+            r["msg"]    = (f"Password-protected — copied to {ENCRYPTED_DIR}/"
+                           if not dry_run else f"Password-protected — would copy to {ENCRYPTED_DIR}/")
             return r
 
         r["pages"] = len(reader.pages)
@@ -818,13 +868,13 @@ def sync_one(pdf_path: Path, root: Path, cfg: dict, logo_bytes,
     try:
         reader = PdfReader(str(pdf_path))
 
-        if reader.is_encrypted:
+        if needs_password(reader):
             if not dry_run:
                 _copy_to(pdf_path, root, ENCRYPTED_DIR)
             r["status"] = "encrypted"
             r["action"] = "skip"
-            r["msg"]    = (f"Encrypted — copied to {ENCRYPTED_DIR}/"
-                           if not dry_run else "Encrypted — would copy to encrypted_pdfs/")
+            r["msg"]    = (f"Password-protected — copied to {ENCRYPTED_DIR}/"
+                           if not dry_run else f"Password-protected — would copy to {ENCRYPTED_DIR}/")
             return r
 
         archived_orig = root / ARCHIVE_DIR / rel

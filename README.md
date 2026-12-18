@@ -9,7 +9,7 @@ Adds a branded accessibility cover page to every PDF in a folder tree, helping o
 - Configurable header and text colors (hex)
 - Logo support: provide a URL, place `logo.svg` next to the script, or omit entirely
 - Archives originals to `_old_pdfs/` preserving subfolder structure
-- Separates encrypted PDFs to `_encrypted_pdfs/`
+- Separates password-protected PDFs to `_encrypted_pdfs/` (encrypted PDFs that open without a password, e.g. print/copy restrictions only, get a cover like any other PDF)
 - Copies unreadable/error PDFs to `_failed_pdfs/`
 - Replace mode to update cover pages on already-processed PDFs
 
