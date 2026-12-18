@@ -6,6 +6,7 @@ add_accessibility_cover.py
 Adds a branded accessibility cover page to every PDF in a folder tree.
 
 • Auto-installs all required dependencies on first run
+• Pre-fills settings from config.md (if present alongside the script)
 • Interactive menu — configure, dry-run, then commit
 • Batch processing with live progress bar + per-batch status
 • Embeds the logo (reads logo.svg alongside the script,
@@ -128,9 +129,108 @@ ENCRYPTED_DIR = "_encrypted_pdfs"
 FAILED_DIR    = "_failed_pdfs"
 BATCH_SIZE    = 50
 
+# Markers stamped onto every cover the tool creates, so a later scan can tell
+# which PDFs already carry one. Two independent signals for robustness:
+#   • document metadata key (fast, checked first)
+#   • an invisible text string on the cover page (survives metadata stripping)
+COVER_MARKER_KEY   = "/ADAAccessibilityCover"
+COVER_MARKER_VALUE = "1"
+COVER_MARKER_TEXT  = "ADA-ACCESSIBILITY-COVER-PAGE-V1"
+
+# Fixed phrases build_cover_page writes onto every cover, regardless of config.
+# Used to recognise covers created before the hidden marker existed.
+COVER_FOOTER_SIGNATURE = "This accessibility notice was added automatically"
+COVER_TEXT_SIGNATURES  = (
+    "Alternative Format Available Upon Request",   # banner subtitle
+    "About This Document",                         # first section heading
+    "Request an Accessible Format",                # contact section heading
+)
+
 LOCAL_LOGO_NAME   = "logo.svg"
+CONFIG_TEMPLATE_NAME = "config.md"
 
 console = Console()
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# CONFIG TEMPLATE LOADER
+# ═══════════════════════════════════════════════════════════════════════════════
+
+# Maps the human labels in config.md (lower-cased) to internal cfg keys.
+CONFIG_FIELD_MAP = {
+    "organization name":          "org_name",
+    "organisation name":          "org_name",
+    "contact name / department":  "contact_name",
+    "contact name":               "contact_name",
+    "contact email":              "contact_email",
+    "contact phone":              "contact_phone",
+    "mailing address":            "mailing_address",
+    "online request url":         "online_request_url",
+    "logo url":                   "logo_url",
+    "logo color":                 "logo_color",
+    "header color":               "header_color",
+    "text color":                 "text_color",
+}
+
+# Fields that must always have a value — a blank in the template keeps the
+# built-in default instead of wiping it. Everything else may be blanked to omit.
+TEMPLATE_KEEP_DEFAULT = {"org_name", "header_color", "text_color"}
+
+
+def load_config_template(cfg: dict) -> bool:
+    """
+    If config.md exists next to the script, parse its 'Field: value' lines and
+    merge them into cfg (in place). Markdown bullets/bold and '#'/'>' lines are
+    ignored. Returns True if the template was found and applied.
+    """
+    path = Path(__file__).parent / CONFIG_TEMPLATE_NAME
+    if not path.exists():
+        return False
+
+    full_color = None      # tri-state: None = not specified in template
+    applied    = 0
+    try:
+        raw_text = path.read_text(encoding="utf-8")
+    except Exception as exc:
+        console.print(f"  [yellow]⚠ Could not read {path.name}: {exc}[/yellow]")
+        return False
+
+    for raw_line in raw_text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or line.startswith(">"):
+            continue
+        # Strip a leading markdown bullet and any bold markers.
+        line = line.lstrip("-*").strip().replace("**", "")
+        if ":" not in line:
+            continue
+        label, value = line.split(":", 1)   # only the first colon separates
+        label = label.strip().lower()
+        value = value.strip()
+
+        if label in ("full color logo", "full-color logo", "use full color logo"):
+            if value:
+                full_color = value.lower() in ("yes", "true", "y", "1", "on")
+            continue
+
+        key = CONFIG_FIELD_MAP.get(label)
+        if key is None:
+            continue
+        if key in TEMPLATE_KEEP_DEFAULT and not value:
+            continue                         # leave the default in place
+        cfg[key] = value
+        applied += 1
+
+    # An explicit full-color choice wins over the Logo Color field.
+    if full_color is True:
+        cfg["logo_color"] = ""
+    elif full_color is False and not cfg.get("logo_color"):
+        cfg["logo_color"] = DEFAULT_LOGO_COLOR
+
+    if applied or full_color is not None:
+        console.print(
+            f"  [dim green]✓ Loaded configuration from {path.name}[/dim green]"
+        )
+        return True
+    return False
 
 # ═══════════════════════════════════════════════════════════════════════════════
 # LOGO HELPERS
@@ -403,6 +503,17 @@ def build_cover_page(cfg: dict, logo_bytes, filename: str = "") -> PdfReader:
         "The original archived document begins on the following page.",
     )
 
+    # ── Hidden detection marker ────────────────────────────────────────────────
+    # Drawn in invisible text render mode so the tool can recognise its own
+    # cover on a later scan — even if the _old_pdfs archive is gone.
+    c.saveState()
+    marker = c.beginText(margin_l, 18)
+    marker.setTextRenderMode(3)        # 3 = invisible (no fill, no stroke)
+    marker.setFont("Helvetica", 1)
+    marker.textLine(COVER_MARKER_TEXT)
+    c.drawText(marker)
+    c.restoreState()
+
     c.save()
     buf.seek(0)
     return PdfReader(buf)
@@ -461,6 +572,7 @@ def process_one(pdf_path: Path, root: Path, cfg: dict, logo_bytes,
         writer.add_page(cover.pages[0])
         for page in reader.pages:
             writer.add_page(page)
+        writer.add_metadata({COVER_MARKER_KEY: COVER_MARKER_VALUE})
         with open(pdf_path, "wb") as f:
             writer.write(f)
 
@@ -578,6 +690,7 @@ def replace_one(orig_path: Path, main_path: Path,
         writer.add_page(cover.pages[0])
         for page in reader.pages:
             writer.add_page(page)
+        writer.add_metadata({COVER_MARKER_KEY: COVER_MARKER_VALUE})
         with open(main_path, "wb") as f:
             writer.write(f)
         r["msg"] = f"Cover replaced — {r['pages']} page(s)"
@@ -623,6 +736,225 @@ def run_replace_processing(pairs: list, cfg: dict, logo_bytes,
 
             parts = [f"[dim]Batch {b_num}/{len(batches)}[/dim]",
                      f"[green]✓ {b_ok} replaced[/green]"]
+            if b_fail:
+                parts.append(f"[red]✗ {b_fail} failed[/red]")
+            console.print("  " + "  ".join(parts))
+
+    return totals
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# SCAN & SYNC  —  detect existing covers, then add or update as needed
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def pdf_has_cover(reader: PdfReader) -> bool:
+    """
+    True if this PDF already carries a cover the tool produced. Checks the
+    document metadata marker first (cheap), then falls back to the invisible
+    text marker on the first page (survives metadata stripping).
+    """
+    try:
+        meta = reader.metadata
+        if meta and meta.get(COVER_MARKER_KEY):
+            return True
+    except Exception:
+        pass
+
+    try:
+        if len(reader.pages):
+            text = reader.pages[0].extract_text() or ""
+            if COVER_MARKER_TEXT in text:
+                return True
+    except Exception:
+        pass
+
+    return False
+
+
+def pdf_has_legacy_cover(reader: PdfReader, org_name: str = "") -> bool:
+    """
+    Heuristic detection for covers created before the hidden marker existed.
+    Reads the first page's text and matches the fixed phrases the cover builder
+    always writes — optionally strengthened by the configured organisation name.
+
+    The footer line is highly specific, so its presence alone is conclusive;
+    otherwise we require "Accessibility Notice" plus a second fixed signature
+    (or the org name) to avoid false positives on ordinary document pages.
+    """
+    try:
+        if not len(reader.pages):
+            return False
+        text = reader.pages[0].extract_text() or ""
+    except Exception:
+        return False
+
+    if not text:
+        return False
+
+    if COVER_FOOTER_SIGNATURE in text:
+        return True
+
+    if "Accessibility Notice" not in text:
+        return False
+
+    if any(sig in text for sig in COVER_TEXT_SIGNATURES):
+        return True
+    if org_name.strip() and org_name.upper() in text.upper():
+        return True
+
+    return False
+
+
+def sync_one(pdf_path: Path, root: Path, cfg: dict, logo_bytes,
+             dry_run: bool) -> dict:
+    """
+    Idempotently bring one PDF up to date:
+      • no cover yet     → add one and archive the original
+      • cover present    → rebuild the cover from the clean original
+                           (archived copy preferred; otherwise strip page 1)
+    """
+    rel = pdf_path.relative_to(root)
+    r = {"path": pdf_path, "status": "ok", "action": "", "pages": 0, "msg": ""}
+    try:
+        reader = PdfReader(str(pdf_path))
+
+        if reader.is_encrypted:
+            if not dry_run:
+                _copy_to(pdf_path, root, ENCRYPTED_DIR)
+            r["status"] = "encrypted"
+            r["action"] = "skip"
+            r["msg"]    = (f"Encrypted — copied to {ENCRYPTED_DIR}/"
+                           if not dry_run else "Encrypted — would copy to encrypted_pdfs/")
+            return r
+
+        archived_orig = root / ARCHIVE_DIR / rel
+        has_archive   = archived_orig.exists()
+        covered       = (has_archive
+                         or pdf_has_cover(reader)
+                         or pdf_has_legacy_cover(reader, cfg.get("org_name", "")))
+
+        # ── No cover yet → add one ─────────────────────────────────────────────
+        if not covered:
+            r["action"] = "add"
+            r["pages"]  = len(reader.pages)
+            if dry_run:
+                r["msg"] = f"Would add cover to {r['pages']}-page document"
+                return r
+
+            _copy_to(pdf_path, root, ARCHIVE_DIR)
+            cover  = build_cover_page(cfg, logo_bytes, filename=pdf_path.name)
+            writer = PdfWriter()
+            writer.add_page(cover.pages[0])
+            for page in reader.pages:
+                writer.add_page(page)
+            writer.add_metadata({COVER_MARKER_KEY: COVER_MARKER_VALUE})
+            with open(pdf_path, "wb") as f:
+                writer.write(f)
+            r["msg"] = f"Cover added — {r['pages']} original page(s) archived"
+            return r
+
+        # ── Cover present → update it from the clean original ──────────────────
+        r["action"] = "update"
+
+        if has_archive:
+            source = PdfReader(str(archived_orig))
+            r["pages"] = len(source.pages)
+            if dry_run:
+                r["msg"] = f"Would update cover on {r['pages']}-page document (from archive)"
+                return r
+        else:
+            # No archive: the live file's first page is our cover. Rebuild the
+            # original by dropping page 1, archiving it, then reading it back so
+            # we never read and overwrite the same file in one pass.
+            r["pages"] = max(0, len(reader.pages) - 1)
+            if dry_run:
+                r["msg"] = f"Would update cover on {r['pages']}-page document (strip + rebuild)"
+                return r
+
+            archived_orig.parent.mkdir(parents=True, exist_ok=True)
+            stripper = PdfWriter()
+            for page in reader.pages[1:]:
+                stripper.add_page(page)
+            with open(archived_orig, "wb") as f:
+                stripper.write(f)
+            source = PdfReader(str(archived_orig))
+
+        cover  = build_cover_page(cfg, logo_bytes, filename=pdf_path.name)
+        writer = PdfWriter()
+        writer.add_page(cover.pages[0])
+        for page in source.pages:
+            writer.add_page(page)
+        writer.add_metadata({COVER_MARKER_KEY: COVER_MARKER_VALUE})
+        with open(pdf_path, "wb") as f:
+            writer.write(f)
+        r["msg"] = f"Cover updated — {r['pages']} original page(s)"
+        return r
+
+    except PdfReadError as e:
+        r["status"] = "failed"; r["action"] = r["action"] or "skip"
+        r["msg"] = f"Unreadable PDF: {e}"
+        if not dry_run:
+            try:
+                _copy_to(pdf_path, root, FAILED_DIR)
+                r["msg"] += f" — copied to {FAILED_DIR}/"
+            except Exception:
+                pass
+    except PermissionError as e:
+        r["status"] = "failed"; r["action"] = r["action"] or "skip"
+        r["msg"] = f"Permission denied: {e}"
+    except Exception as e:
+        r["status"] = "failed"; r["action"] = r["action"] or "skip"
+        r["msg"] = f"Unexpected error: {e}"
+        if not dry_run:
+            try:
+                _copy_to(pdf_path, root, FAILED_DIR)
+                r["msg"] += f" — copied to {FAILED_DIR}/"
+            except Exception:
+                pass
+
+    return r
+
+
+def run_sync_processing(pdfs: list, root: Path, cfg: dict, logo_bytes,
+                        dry_run: bool) -> dict:
+    """Batch scan + add/update covers as needed, with live progress."""
+    totals = {"added": 0, "updated": 0, "encrypted": 0, "failed": 0,
+              "enc_files": [], "fail_files": []}
+    batches = [pdfs[i:i + BATCH_SIZE] for i in range(0, len(pdfs), BATCH_SIZE)]
+    tag     = "[dim][DRY RUN][/dim] " if dry_run else ""
+
+    with Progress(
+        SpinnerColumn(),
+        TextColumn("[bold #000000]{task.description}"),
+        BarColumn(bar_width=36, style="#000000", complete_style="green"),
+        MofNCompleteColumn(),
+        TimeElapsedColumn(),
+        console=console,
+        transient=False,
+    ) as progress:
+        task = progress.add_task(f"{tag}Scanning & syncing…", total=len(pdfs))
+
+        for b_num, batch in enumerate(batches, 1):
+            b_add = b_upd = b_enc = b_fail = 0
+            for pdf in batch:
+                res = sync_one(pdf, root, cfg, logo_bytes, dry_run)
+                if res["status"] == "encrypted":
+                    totals["encrypted"] += 1; b_enc += 1
+                    totals["enc_files"].append(res)
+                elif res["status"] == "failed":
+                    totals["failed"] += 1; b_fail += 1
+                    totals["fail_files"].append(res)
+                elif res["action"] == "add":
+                    totals["added"] += 1; b_add += 1
+                else:
+                    totals["updated"] += 1; b_upd += 1
+                progress.advance(task)
+
+            parts = [f"[dim]Batch {b_num}/{len(batches)}[/dim]",
+                     f"[green]+{b_add} added[/green]",
+                     f"[cyan]↻{b_upd} updated[/cyan]"]
+            if b_enc:
+                parts.append(f"[yellow]🔒 {b_enc} encrypted[/yellow]")
             if b_fail:
                 parts.append(f"[red]✗ {b_fail} failed[/red]")
             console.print("  " + "  ".join(parts))
@@ -759,10 +1091,19 @@ def configure_settings(cfg: dict) -> dict:
         "  Logo SVG URL [dim](blank = use logo.svg from script folder)[/dim]",
         default=cfg["logo_url"],
     )
-    cfg["logo_color"]    = Prompt.ask(
-        "  Logo color (hex) [dim](blank = keep SVG's native colors)[/dim]",
-        default=cfg["logo_color"],
+    full_color = Confirm.ask(
+        "  Use full-color logo? [dim](keep the SVG's native colors, no recolor)[/dim]",
+        default=not cfg.get("logo_color"),
     )
+    if full_color:
+        cfg["logo_color"] = ""
+    else:
+        # Re-tinting to a single color — don't seed the prompt with a blank
+        # default, or Enter would silently fall back to full-color.
+        cfg["logo_color"] = Prompt.ask(
+            "  Logo color (hex)",
+            default=cfg["logo_color"] or DEFAULT_LOGO_COLOR,
+        )
     cfg["header_color"]  = Prompt.ask("  Header color (hex)",   default=cfg["header_color"])
     cfg["text_color"]    = Prompt.ask("  Text color (hex)",     default=cfg["text_color"])
     console.print()
@@ -796,6 +1137,7 @@ def main():
     }
 
     console.print()
+    load_config_template(cfg)   # pre-fill from config.md if present
     logo_bytes = load_logo_bytes(cfg["logo_url"])
 
     while True:
@@ -812,6 +1154,8 @@ def main():
                       "[dim]— preview which files would be processed (safe)[/dim]")
         console.print("  [bold green][2][/bold green]  Full Run       "
                       "[dim]— add cover pages and archive originals[/dim]")
+        console.print("  [bold #5f87ff][6][/bold #5f87ff]  Scan & Sync    "
+                      "[dim]— detect existing covers, then add or update each as needed[/dim]")
         console.print("  [bold magenta][4][/bold magenta]  Replace Covers "
                       f"[dim]— update cover on already-processed PDFs "
                       f"({len(pairs)} found)[/dim]")
@@ -821,7 +1165,7 @@ def main():
                       "[dim]— switch to a different PDF directory[/dim]")
         console.print("  [bold red][0][/bold red]  Exit\n")
 
-        choice = Prompt.ask("  Choice", choices=["0","1","2","3","4","5"], default="1")
+        choice = Prompt.ask("  Choice", choices=["0","1","2","3","4","5","6"], default="1")
         console.print()
 
         if choice == "0":
@@ -956,6 +1300,90 @@ def main():
                     lf.write("FAILED:\n")
                     for r in totals["fail_files"]:
                         lf.write(f"  {r['path']}\n  → {r['msg']}\n\n")
+            console.print(f"\n  [dim]Log → {log_path}[/dim]\n")
+
+        elif choice == "6":
+            # ── Scan & Sync — add covers where missing, update where present ───
+            if not pdfs:
+                console.print("[yellow]⚠ No processable PDFs found.[/yellow]\n")
+                continue
+
+            console.print(
+                f"  Scanning [green]{len(pdfs)}[/green] PDF(s) — each is detected "
+                f"as already-covered or not, then handled accordingly:\n"
+                f"    [green]+[/green] no cover yet  → add one, archive original\n"
+                f"    [cyan]↻[/cyan] cover present  → rebuild from the clean original\n"
+                f"  [dim]Covers added by older versions are recognised by their "
+                f"text, so they're updated too.[/dim]\n"
+            )
+
+            # Dry-run preview first (no changes)
+            console.print("  [bold #000000]Starting Dry Run…[/bold #000000]\n")
+            start   = time.time()
+            totals  = run_sync_processing(pdfs, root, cfg, logo_bytes, dry_run=True)
+            elapsed = time.time() - start
+
+            console.print()
+            console.print(Rule("[bold #000000]Scan & Sync Preview — Complete[/bold #000000]"))
+            t = Table(box=box.SIMPLE, show_header=False, padding=(0, 4))
+            t.add_column("", style="bold", min_width=22)
+            t.add_column("")
+            t.add_row("+  Would add",     f"[green]{totals['added']}[/green]")
+            t.add_row("↻  Would update",  f"[cyan]{totals['updated']}[/cyan]")
+            t.add_row("🔒  Encrypted",     f"[yellow]{totals['encrypted']}[/yellow]")
+            t.add_row("✗  Would fail",    f"[red]{totals['failed']}[/red]")
+            t.add_row("⏱  Time",          f"[dim]{elapsed:.1f}s[/dim]")
+            console.print(t)
+            console.print()
+
+            if totals["added"] == 0 and totals["updated"] == 0:
+                console.print("[yellow]Nothing to add or update.[/yellow]\n")
+                continue
+
+            console.print(
+                f"  ⚠  [bold]This will modify "
+                f"[green]{totals['added'] + totals['updated']}[/green] file(s).[/bold]\n"
+                f"     Originals → [cyan]{root / ARCHIVE_DIR}[/cyan]\n"
+            )
+            if not Confirm.ask("  Proceed with Scan & Sync?", default=False):
+                console.print("[dim]  Cancelled — no files were changed.[/dim]\n")
+                continue
+
+            # Live run
+            console.print("\n  [bold #000000]Scanning & syncing…[/bold #000000]\n")
+            start   = time.time()
+            totals  = run_sync_processing(pdfs, root, cfg, logo_bytes, dry_run=False)
+            elapsed = time.time() - start
+
+            console.print()
+            console.print(Rule("[bold #000000]Scan & Sync — Complete[/bold #000000]"))
+            t = Table(box=box.SIMPLE, show_header=False, padding=(0, 4))
+            t.add_column("", style="bold", min_width=22)
+            t.add_column("")
+            t.add_row("+  Added",     f"[green]{totals['added']}[/green]")
+            t.add_row("↻  Updated",   f"[cyan]{totals['updated']}[/cyan]")
+            t.add_row("🔒  Encrypted", f"[yellow]{totals['encrypted']}[/yellow]")
+            t.add_row("✗  Failed",    f"[red]{totals['failed']}[/red]")
+            t.add_row("⏱  Time",      f"[dim]{elapsed:.1f}s[/dim]")
+            console.print(t)
+
+            if totals["fail_files"]:
+                console.print("\n[bold red]Failed:[/bold red]")
+                for r in totals["fail_files"]:
+                    console.print(f"  [red]✗[/red] [dim]{r['path']}[/dim]  — {r['msg']}")
+
+            # Log
+            log_path = root / "scan_sync_log.txt"
+            with open(log_path, "w") as lf:
+                lf.write(f"Scan & Sync run: {time.strftime('%Y-%m-%d %H:%M:%S')}\n")
+                lf.write(f"Target: {root}\n")
+                lf.write(f"Added: {totals['added']}  Updated: {totals['updated']}  "
+                         f"Encrypted: {totals['encrypted']}  Failed: {totals['failed']}\n\n")
+                for key, label in [("enc_files", "ENCRYPTED"), ("fail_files", "FAILED")]:
+                    if totals[key]:
+                        lf.write(f"{label}:\n")
+                        for r in totals[key]:
+                            lf.write(f"  {r['path']}\n  → {r['msg']}\n\n")
             console.print(f"\n  [dim]Log → {log_path}[/dim]\n")
 
 
