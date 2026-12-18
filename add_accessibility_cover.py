@@ -15,6 +15,7 @@ Adds a branded accessibility cover page to every PDF in a folder tree.
 • Password-protected PDFs copied to  _encrypted_pdfs/
   (encrypted PDFs that open without a password are covered normally)
 • Unreadable / error PDFs copied to  _failed_pdfs/
+• Undo Covers restores originals from _old_pdfs/ (or strips the cover page)
 ──────────────────────────────────────────────────────────────────────────────
 
 Copyright (C) 2026  Daniel Kedinger
@@ -71,7 +72,7 @@ _ensure_deps()
 # STEP 1 — Imports
 # ═══════════════════════════════════════════════════════════════════════════════
 
-import io, re, shlex, shutil, time, textwrap
+import io, os, re, shlex, shutil, time, textwrap
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 
@@ -1013,6 +1014,184 @@ def run_sync_processing(pdfs: list, root: Path, cfg: dict, logo_bytes,
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
+# UNDO COVERS  —  put originals back, removing the tool's cover page
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def find_ancestor_archive(root: Path) -> Path | None:
+    """
+    If root has no _old_pdfs/ but a parent folder does, return that parent.
+    Archive paths are relative to the folder a run was started in, so undoing
+    from a subfolder would miss them and fall back to the lossier page strip.
+    """
+    if (root / ARCHIVE_DIR).is_dir():
+        return None
+    for parent in root.parents:
+        if (parent / ARCHIVE_DIR).is_dir():
+            return parent
+    return None
+
+
+def undo_one(pdf_path: Path, root: Path, org_name: str, dry_run: bool) -> dict:
+    """
+    Remove the tool's cover from one live PDF:
+      • cover + archived original → move the original back (byte-identical)
+      • cover, no archive         → drop page 1 (pages intact, not byte-identical)
+      • archive, but no cover     → skip as a conflict: the live file may have
+                                    been replaced since, so don't overwrite it
+      • neither                   → nothing to undo
+    Actions: "restore" | "strip" | "conflict" | "none"
+    """
+    rel = pdf_path.relative_to(root)
+    archived_orig = root / ARCHIVE_DIR / rel
+    has_archive = archived_orig.is_file()
+    r = {"path": pdf_path, "status": "ok", "action": "none", "pages": 0, "msg": ""}
+    try:
+        reader = PdfReader(str(pdf_path))
+        # The tool never writes encrypted output, so a locked file has no cover.
+        covered = (not needs_password(reader)) and (
+            pdf_has_cover(reader) or pdf_has_legacy_cover(reader, org_name))
+
+        if covered and has_archive:
+            r["action"] = "restore"
+            if dry_run:
+                r["msg"] = f"Would restore original from {ARCHIVE_DIR}/"
+                return r
+            os.replace(archived_orig, pdf_path)
+            r["msg"] = f"Original restored from {ARCHIVE_DIR}/"
+            return r
+
+        if covered:
+            r["pages"] = len(reader.pages) - 1
+            if r["pages"] < 1:
+                r["status"] = "failed"; r["action"] = "strip"
+                r["msg"] = "Only page is the cover and no original was archived — left as is"
+                return r
+            r["action"] = "strip"
+            if dry_run:
+                r["msg"] = f"Would remove cover page (no archive) — {r['pages']} page(s) kept"
+                return r
+            writer = PdfWriter()
+            for page in reader.pages[1:]:
+                writer.add_page(page)
+            tmp = pdf_path.with_name(pdf_path.name + ".undo-tmp")
+            with open(tmp, "wb") as f:
+                writer.write(f)
+            os.replace(tmp, pdf_path)
+            r["msg"] = f"Cover page removed (no archive) — {r['pages']} page(s) kept"
+            return r
+
+        if has_archive:
+            r["action"] = "conflict"
+            r["msg"] = (f"Archived original exists but this file has no cover — "
+                        f"it may have been replaced since; skipped")
+            return r
+
+        r["msg"] = "No cover — nothing to undo"
+        return r
+
+    except PdfReadError as e:
+        r["status"] = "failed"; r["msg"] = f"Unreadable PDF: {e}"
+    except PermissionError as e:
+        r["status"] = "failed"; r["msg"] = f"Permission denied: {e}"
+    except Exception as e:
+        r["status"] = "failed"; r["msg"] = f"Unexpected error: {e}"
+    return r
+
+
+def remove_empty_archive_dirs(root: Path) -> None:
+    """Delete folders under _old_pdfs/ (and _old_pdfs/ itself) left empty."""
+    archive_root = root / ARCHIVE_DIR
+    if not archive_root.is_dir():
+        return
+    for d in sorted((p for p in archive_root.rglob("*") if p.is_dir()),
+                    key=lambda p: len(p.parts), reverse=True):
+        try:
+            d.rmdir()          # only succeeds when empty
+        except OSError:
+            pass
+    try:
+        archive_root.rmdir()
+    except OSError:
+        pass
+
+
+def run_undo_processing(pdfs: list, root: Path, org_name: str,
+                        dry_run: bool) -> dict:
+    """Batch undo with live progress."""
+    totals = {"restore": 0, "strip": 0, "conflict": 0, "none": 0, "failed": 0,
+              "strip_files": [], "conflict_files": [], "fail_files": []}
+    batches = [pdfs[i:i + BATCH_SIZE] for i in range(0, len(pdfs), BATCH_SIZE)]
+    tag     = "[dim][DRY RUN][/dim] " if dry_run else ""
+
+    with Progress(
+        SpinnerColumn(),
+        TextColumn("[bold #000000]{task.description}"),
+        BarColumn(bar_width=36, style="#000000", complete_style="green"),
+        MofNCompleteColumn(),
+        TimeElapsedColumn(),
+        console=console,
+        transient=False,
+    ) as progress:
+        task = progress.add_task(f"{tag}Undoing covers…", total=len(pdfs))
+
+        for b_num, batch in enumerate(batches, 1):
+            b = {"restore": 0, "strip": 0, "conflict": 0, "failed": 0}
+            for pdf in batch:
+                res = undo_one(pdf, root, org_name, dry_run)
+                if res["status"] == "failed":
+                    key = "failed"
+                    totals["fail_files"].append(res)
+                else:
+                    key = res["action"]
+                    if key == "strip":
+                        totals["strip_files"].append(res)
+                    elif key == "conflict":
+                        totals["conflict_files"].append(res)
+                totals[key] += 1
+                if key in b:
+                    b[key] += 1
+                progress.advance(task)
+
+            parts = [f"[dim]Batch {b_num}/{len(batches)}[/dim]",
+                     f"[green]↺{b['restore']} restored[/green]",
+                     f"[cyan]✂{b['strip']} stripped[/cyan]"]
+            if b["conflict"]:
+                parts.append(f"[yellow]⚠ {b['conflict']} skipped[/yellow]")
+            if b["failed"]:
+                parts.append(f"[red]✗ {b['failed']} failed[/red]")
+            console.print("  " + "  ".join(parts))
+
+    if not dry_run:
+        remove_empty_archive_dirs(root)
+    return totals
+
+
+def print_undo_table(totals: dict, elapsed: float, dry_run: bool) -> None:
+    w = "Would " if dry_run else ""
+    title = "Undo Covers Preview — Complete" if dry_run else "Undo Covers — Complete"
+    console.print()
+    console.print(Rule(f"[bold #000000]{title}[/bold #000000]"))
+    t = Table(box=box.SIMPLE, show_header=False, padding=(0, 4))
+    t.add_column("", style="bold", min_width=26)
+    t.add_column("")
+    t.add_row(f"↺  {w}restore original" if dry_run else "↺  Restored original",
+              f"[green]{totals['restore']}[/green]")
+    t.add_row(f"✂  {w}strip cover page" if dry_run else "✂  Stripped cover page",
+              f"[cyan]{totals['strip']}[/cyan]")
+    t.add_row("⚠  Skipped (conflict)", f"[yellow]{totals['conflict']}[/yellow]")
+    t.add_row("·  No cover",           f"[dim]{totals['none']}[/dim]")
+    t.add_row("✗  Failed",             f"[red]{totals['failed']}[/red]")
+    t.add_row("⏱  Time",               f"[dim]{elapsed:.1f}s[/dim]")
+    console.print(t)
+    for key, label, color in [("conflict_files", "Skipped (archive exists, no cover):", "yellow"),
+                              ("fail_files", "Failed:", "red")]:
+        if totals[key]:
+            console.print(f"\n[bold {color}]{label}[/bold {color}]")
+            for r in totals[key]:
+                console.print(f"  [{color}]•[/{color}] [dim]{r['path']}[/dim]  — {r['msg']}")
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
 # MENU SYSTEM
 # ═══════════════════════════════════════════════════════════════════════════════
 
@@ -1209,13 +1388,15 @@ def main():
         console.print("  [bold magenta][4][/bold magenta]  Replace Covers "
                       f"[dim]— update cover on already-processed PDFs "
                       f"({len(pairs)} found)[/dim]")
+        console.print("  [bold #d75f00][7][/bold #d75f00]  Undo Covers    "
+                      "[dim]— remove covers and put the original PDFs back[/dim]")
         console.print("  [bold yellow][3][/bold yellow]  Configure      "
                       "[dim]— update org name, contact details, colors, or logo URL[/dim]")
         console.print("  [bold blue][5][/bold blue]  Change Folder  "
                       "[dim]— switch to a different PDF directory[/dim]")
         console.print("  [bold red][0][/bold red]  Exit\n")
 
-        choice = Prompt.ask("  Choice", choices=["0","1","2","3","4","5","6"], default="1")
+        choice = Prompt.ask("  Choice", choices=["0","1","2","3","4","5","6","7"], default="1")
         console.print()
 
         if choice == "0":
@@ -1430,6 +1611,79 @@ def main():
                 lf.write(f"Added: {totals['added']}  Updated: {totals['updated']}  "
                          f"Encrypted: {totals['encrypted']}  Failed: {totals['failed']}\n\n")
                 for key, label in [("enc_files", "ENCRYPTED"), ("fail_files", "FAILED")]:
+                    if totals[key]:
+                        lf.write(f"{label}:\n")
+                        for r in totals[key]:
+                            lf.write(f"  {r['path']}\n  → {r['msg']}\n\n")
+            console.print(f"\n  [dim]Log → {log_path}[/dim]\n")
+
+        elif choice == "7":
+            # ── Undo Covers — restore originals / strip cover pages ───────────
+            if not pdfs:
+                console.print("[yellow]⚠ No processable PDFs found.[/yellow]\n")
+                continue
+
+            ancestor = find_ancestor_archive(root)
+            if ancestor:
+                console.print(
+                    f"  [yellow]⚠ This folder has no {ARCHIVE_DIR}/, but "
+                    f"[cyan]{ancestor}[/cyan] does.[/yellow]\n"
+                    f"    The cover run was probably started there. Undoing from here "
+                    f"can't use those archived originals,\n"
+                    f"    so covers would be stripped instead of the originals restored.\n"
+                    f"    Use [bold]5[/bold] (Change Folder) to switch to "
+                    f"[cyan]{ancestor}[/cyan] first.\n"
+                )
+                if not Confirm.ask("  Continue in this folder anyway?", default=False):
+                    console.print("[dim]  Cancelled — no files were changed.[/dim]\n")
+                    continue
+
+            console.print(
+                f"  Checking [green]{len(pdfs)}[/green] PDF(s) for covers this tool added:\n"
+                f"    [green]↺[/green] archived original found → move it back "
+                f"(exact original file)\n"
+                f"    [cyan]✂[/cyan] no archived original   → remove page 1 "
+                f"(pages kept, file not byte-identical)\n"
+                f"    [yellow]⚠[/yellow] archive but no cover    → skipped "
+                f"(file may have been replaced since)\n"
+            )
+
+            org_name = cfg.get("org_name", "")
+            console.print("  [bold #000000]Starting Dry Run…[/bold #000000]\n")
+            start   = time.time()
+            totals  = run_undo_processing(pdfs, root, org_name, dry_run=True)
+            print_undo_table(totals, time.time() - start, dry_run=True)
+            console.print()
+
+            n = totals["restore"] + totals["strip"]
+            if n == 0:
+                console.print("[yellow]Nothing to undo.[/yellow]\n")
+                continue
+
+            console.print(
+                f"  ⚠  [bold]This will modify [green]{n}[/green] file(s).[/bold]\n"
+                f"     Restored originals are moved out of "
+                f"[cyan]{root / ARCHIVE_DIR}[/cyan]\n"
+            )
+            if not Confirm.ask("  Proceed with Undo Covers?", default=False):
+                console.print("[dim]  Cancelled — no files were changed.[/dim]\n")
+                continue
+
+            console.print("\n  [bold #000000]Undoing covers…[/bold #000000]\n")
+            start   = time.time()
+            totals  = run_undo_processing(pdfs, root, org_name, dry_run=False)
+            print_undo_table(totals, time.time() - start, dry_run=False)
+
+            log_path = root / "undo_covers_log.txt"
+            with open(log_path, "w") as lf:
+                lf.write(f"Undo Covers run: {time.strftime('%Y-%m-%d %H:%M:%S')}\n")
+                lf.write(f"Target: {root}\n")
+                lf.write(f"Restored: {totals['restore']}  Stripped: {totals['strip']}  "
+                         f"Skipped: {totals['conflict']}  No cover: {totals['none']}  "
+                         f"Failed: {totals['failed']}\n\n")
+                for key, label in [("strip_files", "STRIPPED (no archived original)"),
+                                   ("conflict_files", "SKIPPED (archive exists, no cover)"),
+                                   ("fail_files", "FAILED")]:
                     if totals[key]:
                         lf.write(f"{label}:\n")
                         for r in totals[key]:
